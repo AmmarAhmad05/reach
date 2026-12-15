@@ -1,5 +1,6 @@
 const express = require("express");
 const { execFile } = require("child_process");
+const net = require("net");
 const path = require("path");
 
 const app = express();
@@ -80,6 +81,31 @@ app.get("/", (_req, res) => {
   res.type("html").send(page(null, null));
 });
 
+// Reachability check without ICMP privileges: try a short TCP connection to a
+// couple of common ports. The host is passed to net.connect as a parameter, so
+// (like execFile) there is no shell and nothing can be injected.
+function tcpCheck(host, done) {
+  const ports = [443, 80];
+  let i = 0;
+  const tryNext = () => {
+    if (i >= ports.length) return done("down", "no reply (no TCP response on 443 or 80)");
+    const port = ports[i++];
+    const sock = net.connect({ host, port });
+    let settled = false;
+    const finish = (ok, msg) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      ok ? done("up", msg) : tryNext();
+    };
+    sock.setTimeout(2000);
+    sock.on("connect", () => finish(true, `reachable — TCP port ${port} open`));
+    sock.on("timeout", () => finish(false));
+    sock.on("error", () => finish(false));
+  };
+  tryNext();
+}
+
 app.post("/", (req, res) => {
   const host = String(req.body.host || "").trim();
   if (!host) {
@@ -88,13 +114,30 @@ app.post("/", (req, res) => {
   if (!isValidHost(host)) {
     return res.status(400).type("html").send(page("Enter a valid hostname or IP address.", null));
   }
+
+  let sent = false;
+  const reply = (status, detail) => {
+    if (sent) return;
+    sent = true;
+    res.type("html").send(page(null, { host, status, detail: String(detail).slice(0, 800) }));
+  };
+
   // execFile runs ping directly with an argument array — no shell — so the host
-  // is always a single literal argument and can never be a shell command.
-  execFile("ping", ["-c", "1", "-W", "2", host], { timeout: 4000 }, (err, stdout, stderr) => {
-    const detail = (stdout || stderr || (err && err.message) || "no reply").slice(0, 800);
-    const status = err ? "down" : "up";
-    res.type("html").send(page(null, { host, status, detail }));
-  });
+  // is always a single literal argument and can never be a shell command. Where
+  // the host cannot run ping (ICMP is often not permitted on cloud hosts), fall
+  // back to the TCP check instead of failing.
+  try {
+    execFile("ping", ["-c", "1", "-W", "2", host], { timeout: 4000 }, (err, stdout, stderr) => {
+      if (err && (err.code === "ENOENT" || err.code === "EPERM" || err.code === "EACCES")) {
+        return tcpCheck(host, reply);
+      }
+      const detail = stdout || stderr || (err && err.message) || "no reply";
+      reply(err ? "down" : "up", detail);
+    });
+  } catch (e) {
+    // Some environments throw EPERM synchronously when ping cannot be spawned.
+    tcpCheck(host, reply);
+  }
 });
 
 const port = Number(process.env.PORT || 3000);
